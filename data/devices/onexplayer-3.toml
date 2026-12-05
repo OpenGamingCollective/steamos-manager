@@ -7,3 +7,6 @@ friendly_name = "ONEXPLAYER 3"
 
 [tdp_limit]
 method = "power_station"
+
+[battery_charge_limit]
+method = "acpi_sb"
