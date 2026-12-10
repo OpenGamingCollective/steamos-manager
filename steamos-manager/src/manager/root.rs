@@ -34,8 +34,9 @@ use crate::job::JobManager;
 use crate::platform::{ServiceConfig, platform_config};
 use crate::power::{
     CPUBoostState, CPUScalingGovernor, CpuScheduler, CpuSchedulerManager, PlatformProfileDriver,
-    TdpLimitManager, platform_profile_driver, set_cpu_boost_state, set_cpu_scaling_governor,
-    set_max_charge_level, tdp_limit_manager,
+    TdpLimitManager, charge_types_long_life_limit, check_charge_types_limit, get_max_charge_level,
+    platform_profile_driver, set_cpu_boost_state, set_cpu_scaling_governor, set_max_charge_level,
+    tdp_limit_manager,
 };
 use crate::process::{run_script, script_exit_code, script_output};
 use crate::session::root::{clean_temporary_sessions, set_default_session, set_temporary_session};
@@ -727,17 +728,56 @@ impl SteamOSManager {
     #[zbus(signal)]
     async fn max_charge_level_changed(signal_emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 
+    /// Only used for the charge_types method, whose limit firmware cannot report
+    #[zbus(property(emits_changed_signal = "false"))]
+    async fn max_charge_level(&self) -> fdo::Result<i32> {
+        let (tx, rx) = oneshot::channel();
+        self.channel
+            .send(DaemonCommand::ContextCommand(
+                RootCommand::GetChargeTypesLimit(tx),
+            ))
+            .await
+            .inspect_err(|message| error!("Error sending GetChargeTypesLimit command: {message}"))
+            .map_err(to_zbus_fdo_error)?;
+        match rx
+            .await
+            .inspect_err(|message| error!("Error receiving GetChargeTypesLimit reply: {message}"))
+            .map_err(to_zbus_fdo_error)?
+        {
+            Some(level) => Ok(level),
+            None => get_max_charge_level().await.map_err(to_zbus_fdo_error),
+        }
+    }
+
     async fn set_max_charge_level(
         &mut self,
         level: i32,
         #[zbus(connection)] connection: &Connection,
         #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] ctx: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
         if !self.order.check_header(header, "SetMaxChargeLevel") {
             debug!("SetMaxChargeLevel: discarding out of order serial");
             return Ok(());
         }
-        let written = set_max_charge_level(if level == -1 { 0 } else { level })
+        let level = if level == -1 { 0 } else { level };
+        if charge_types_long_life_limit().await.is_some() {
+            check_charge_types_limit(level)
+                .await
+                .map_err(to_zbus_fdo_error)?;
+            self.channel
+                .send(DaemonCommand::ContextCommand(
+                    RootCommand::SetChargeTypesLimit(level),
+                ))
+                .await
+                .inspect_err(|message| {
+                    error!("Error sending SetChargeTypesLimit command: {message}")
+                })
+                .map_err(to_zbus_fdo_error)?;
+            Self::max_charge_level_changed(&ctx).await?;
+            return Ok(());
+        }
+        let written = set_max_charge_level(level)
             .await
             .map_err(to_zbus_fdo_error)?;
         let connection = connection.clone();

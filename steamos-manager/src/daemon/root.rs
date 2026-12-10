@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tokio::sync::mpsc::Sender;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::error;
 use tracing::subscriber::set_global_default;
@@ -21,6 +21,7 @@ use crate::ds_inhibit::Inhibitor;
 use crate::inputplumber::DeckService;
 use crate::manager::root::SteamOSManager;
 use crate::path;
+use crate::power::ChargeTypesLimitService;
 use crate::sls::ftrace::Ftrace;
 use crate::sls::{LogLayer, LogReceiver};
 use crate::sysfs::SysfsWriterService;
@@ -43,12 +44,22 @@ pub(crate) struct RootState {
 #[derive(Copy, Clone, Default, Deserialize, Serialize, Debug)]
 pub(crate) struct RootServicesState {
     pub ds_inhibit: DsInhibit,
+    #[serde(default)]
+    pub battery_charge_limit: BatteryChargeLimitState,
 }
 
 #[derive(Debug)]
 pub(crate) enum RootCommand {
     SetDsInhibit(bool),
     GetDsInhibit(oneshot::Sender<bool>),
+    SetChargeTypesLimit(i32),
+    GetChargeTypesLimit(oneshot::Sender<Option<i32>>),
+}
+
+#[derive(Copy, Clone, Default, Deserialize, Serialize, Debug)]
+pub(crate) struct BatteryChargeLimitState {
+    /// Limit requested for the charge_types method; firmware cannot report it
+    pub charge_types_limit: Option<i32>,
 }
 
 #[derive(Copy, Clone, Deserialize, Serialize, Debug)]
@@ -67,6 +78,7 @@ pub(crate) struct RootContext {
     channel: Sender<Command>,
 
     ds_inhibit: Option<CancellationToken>,
+    charge_types_limit: Option<watch::Sender<Option<i32>>>,
 }
 
 impl RootContext {
@@ -75,6 +87,7 @@ impl RootContext {
             state: RootState::default(),
             channel,
             ds_inhibit: None,
+            charge_types_limit: None,
         }
     }
 
@@ -133,6 +146,12 @@ impl DaemonContext for RootContext {
 
         self.reload_ds_inhibit(daemon).await?;
 
+        let (tx, rx) = watch::channel(self.state.services.battery_charge_limit.charge_types_limit);
+        if let Some(service) = ChargeTypesLimitService::init(rx).await {
+            daemon.add_service(service);
+            self.charge_types_limit = Some(tx);
+        }
+
         Ok(())
     }
 
@@ -158,6 +177,16 @@ impl DaemonContext for RootContext {
             }
             RootCommand::GetDsInhibit(sender) => {
                 let _ = sender.send(self.ds_inhibit.is_some());
+            }
+            RootCommand::SetChargeTypesLimit(limit) => {
+                self.state.services.battery_charge_limit.charge_types_limit = Some(limit);
+                if let Some(tx) = self.charge_types_limit.as_ref() {
+                    tx.send_replace(Some(limit));
+                }
+                self.channel.send(DaemonCommand::WriteState).await?;
+            }
+            RootCommand::GetChargeTypesLimit(sender) => {
+                let _ = sender.send(self.state.services.battery_charge_limit.charge_types_limit);
             }
         }
         Ok(())

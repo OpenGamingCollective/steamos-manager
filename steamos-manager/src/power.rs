@@ -19,6 +19,7 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 use strum::{Display, EnumIter, EnumString, VariantNames};
 use tokio::fs::{self, File, read_dir, read_to_string, try_exists};
 use tokio::io::{AsyncWriteExt, ErrorKind, Interest};
@@ -26,9 +27,11 @@ use tokio::net::unix::pipe;
 #[cfg(not(test))]
 use tokio::sync::OnceCell;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, oneshot, watch};
 use tokio::task::JoinSet;
-use tracing::{debug, error, warn};
+use tokio::time::{MissedTickBehavior, interval};
+use tokio_stream::StreamExt;
+use tracing::{debug, error, info, warn};
 use zbus::names::OwnedBusName;
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue};
@@ -49,7 +52,9 @@ use crate::manager::user::TdpLimit1;
 use crate::platform::scx_config;
 use crate::proxy::TdpLimit1Proxy;
 use crate::sysfs::{SysfsWritten, find_sysdir, sysfs_queued_write};
-use crate::systemd::{EnableState, JobMode, SystemdUnit};
+use crate::systemd::{
+    EnableState, JobMode, Login1ManagerProxy, PrepareForSleep, PrepareForSleepStream, SystemdUnit,
+};
 #[cfg(test)]
 use crate::testing;
 use crate::{
@@ -94,6 +99,10 @@ const SB_PATHS: &[&str] = &[
 const SB_PATHS: &[&str] = &["power_supply", "power_supply_legacy"];
 pub const BATTERY_DEFAULT_SUGGESTED_MINIMUM_LIMIT: i32 = 10;
 const SB_LIMIT_PATH: &str = "charge_control_end_threshold";
+const SB_CHARGE_TYPES_PATH: &str = "charge_types";
+const CHARGE_TYPE_LONG_LIFE: &str = "Long_Life";
+const CHARGE_TYPE_STANDARD: &str = "Standard";
+const CHARGE_TYPES_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 #[cfg(not(test))]
 static PLATFORM_PROFILE: OnceCell<ArcMutexBox<dyn PlatformProfileDriver>> = OnceCell::const_new();
@@ -317,6 +326,12 @@ pub(crate) enum TdpManagerCommand {
 pub(crate) enum BatteryChargeLimitMethod {
     #[default]
     AcpiSb,
+    /// Battery health mode in `charge_types`, e.g. acer-wmi-battery, where
+    /// firmware fixes the `Long_Life` limit at `long_life_limit`. Applied by
+    /// `ChargeTypesLimitService`.
+    ChargeTypes {
+        long_life_limit: i32,
+    },
     HwmonAttribute {
         hwmon: String,
         attribute: String,
@@ -1134,32 +1149,47 @@ impl TdpLimitManager for PowerStationTdpLimitManager {
     }
 }
 
-async fn find_battery_charge_path() -> Result<PathBuf> {
+async fn battery_charge_limit_method() -> Result<BatteryChargeLimitMethod> {
     let config = device_config().await?;
     let config = config
         .as_ref()
         .and_then(|config| config.battery_charge_limit.as_ref())
         .ok_or(anyhow!("No battery charge limit configured"))?;
+    Ok(config.method.clone())
+}
 
-    match &config.method {
+async fn find_battery_attribute(attribute: &str) -> Result<Option<PathBuf>> {
+    for base in SB_PATHS {
+        let mut dir = match read_dir(path(base)).await {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        while let Some(entry) = dir.next_entry().await? {
+            let path = entry.path();
+            let path = match read_to_string(path.join("type")).await {
+                Ok(s) if s.trim() == "Battery" => path.join(attribute),
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+                _ => continue,
+            };
+            if try_exists(&path).await? {
+                return Ok(Some(path));
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn find_battery_charge_path() -> Result<PathBuf> {
+    match battery_charge_limit_method().await? {
         BatteryChargeLimitMethod::AcpiSb => {
-            for base in SB_PATHS {
-                let mut dir = match read_dir(path(base)).await {
-                    Ok(dir) => dir,
-                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                    Err(e) => return Err(e.into()),
-                };
-                while let Some(entry) = dir.next_entry().await? {
-                    let path = entry.path();
-                    let path = match read_to_string(path.join("type")).await {
-                        Ok(s) if s.trim() == "Battery" => path.join(SB_LIMIT_PATH),
-                        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
-                        _ => continue,
-                    };
-                    if try_exists(&path).await? {
-                        return Ok(path);
-                    }
-                }
+            if let Some(path) = find_battery_attribute(SB_LIMIT_PATH).await? {
+                return Ok(path);
+            }
+        }
+        BatteryChargeLimitMethod::ChargeTypes { .. } => {
+            if let Some(path) = find_battery_attribute(SB_CHARGE_TYPES_PATH).await? {
+                return Ok(path);
             }
         }
         BatteryChargeLimitMethod::HwmonAttribute { hwmon, attribute } => {
@@ -1185,16 +1215,221 @@ fn parse_max_charge_level(result: std::io::Result<String>) -> Result<i32> {
     }
 }
 
+fn selected_charge_type(contents: &str) -> Result<&str> {
+    contents
+        .split_whitespace()
+        .find_map(|charge_type| charge_type.strip_prefix('[')?.strip_suffix(']'))
+        .ok_or(anyhow!("No charge type selected"))
+}
+
+/// Returns `long_life_limit` when `Long_Life` is selected and 0 (no limit)
+/// for any other charge type
+fn parse_charge_types_level(contents: &str, long_life_limit: i32) -> Result<i32> {
+    if selected_charge_type(contents)? == CHARGE_TYPE_LONG_LIFE {
+        Ok(long_life_limit)
+    } else {
+        Ok(0)
+    }
+}
+
 pub(crate) async fn get_max_charge_level() -> Result<i32> {
     let path = find_battery_charge_path().await?;
-    parse_max_charge_level(read_to_string(path).await)
+    let contents = read_to_string(path).await;
+    if let BatteryChargeLimitMethod::ChargeTypes { long_life_limit } =
+        battery_charge_limit_method().await?
+    {
+        let contents = contents.map_err(|e| anyhow!("Error reading sysfs: {e}"))?;
+        return parse_charge_types_level(&contents, long_life_limit);
+    }
+    parse_max_charge_level(contents)
 }
 
 pub(crate) async fn set_max_charge_level(limit: i32) -> Result<oneshot::Receiver<SysfsWritten>> {
     ensure!((0..=100).contains(&limit), "Invalid limit");
-    let data = limit.to_string();
     let path = find_battery_charge_path().await?;
-    sysfs_queued_write(path, data.as_bytes().to_owned()).await
+    ensure!(
+        charge_types_long_life_limit().await.is_none(),
+        "charge_types limits are applied by ChargeTypesLimitService"
+    );
+    sysfs_queued_write(path, limit.to_string().into_bytes()).await
+}
+
+/// Returns the firmware `Long_Life` limit if the battery charge limit uses
+/// `charge_types`
+pub(crate) async fn charge_types_long_life_limit() -> Option<i32> {
+    match battery_charge_limit_method().await {
+        Ok(BatteryChargeLimitMethod::ChargeTypes { long_life_limit }) => Some(long_life_limit),
+        _ => None,
+    }
+}
+
+/// Checks a limit for `ChargeTypesLimitService` before it is stored
+pub(crate) async fn check_charge_types_limit(limit: i32) -> Result<()> {
+    ensure!((0..=100).contains(&limit), "Invalid limit");
+    find_battery_charge_path().await.map(|_| ())
+}
+
+async fn battery_capacity() -> Result<i32> {
+    let path = find_battery_attribute("capacity")
+        .await?
+        .ok_or(anyhow!("Battery not found"))?;
+    Ok(read_to_string(path).await?.trim().parse()?)
+}
+
+/// `Long_Life` stops charging at `long_life_limit` and holds any higher level,
+/// so a higher limit is reached by charging in `Standard` until the battery
+/// gets there. 0 and 100 mean no limit.
+fn charge_type_for_limit(limit: i32, long_life_limit: i32, capacity: i32) -> &'static str {
+    if limit <= 0 || limit >= 100 || (limit > long_life_limit && capacity < limit) {
+        CHARGE_TYPE_STANDARD
+    } else {
+        CHARGE_TYPE_LONG_LIFE
+    }
+}
+
+/// Applies the battery charge limit for the `charge_types` method. Limits
+/// above the firmware limit are followed by polling the battery level, and
+/// `Long_Life` is selected before sleep and shutdown so the battery never
+/// charges past the limit while nothing is watching.
+pub(crate) struct ChargeTypesLimitService {
+    /// Requested limit, `None` until one is requested; the firmware setting is
+    /// left alone until then
+    limit: watch::Receiver<Option<i32>>,
+    long_life_limit: i32,
+}
+
+impl ChargeTypesLimitService {
+    pub(crate) async fn init(
+        limit: watch::Receiver<Option<i32>>,
+    ) -> Option<ChargeTypesLimitService> {
+        let long_life_limit = charge_types_long_life_limit().await?;
+        Some(ChargeTypesLimitService {
+            limit,
+            long_life_limit,
+        })
+    }
+
+    /// Whether the limit is above the firmware limit and needs polling
+    fn polling(&self) -> bool {
+        matches!(*self.limit.borrow(), Some(limit) if limit > self.long_life_limit && limit < 100)
+    }
+
+    async fn select(&self, charge_type: &str) -> Result<()> {
+        let path = find_battery_charge_path().await?;
+        if selected_charge_type(&read_to_string(&path).await?)? != charge_type {
+            info!("Selecting {charge_type} battery charge type");
+            write_synced(path, charge_type.as_bytes()).await?;
+        }
+        Ok(())
+    }
+
+    async fn update(&self) -> Result<()> {
+        let Some(limit) = *self.limit.borrow() else {
+            return Ok(());
+        };
+        let capacity = if self.polling() {
+            battery_capacity().await?
+        } else {
+            0
+        };
+        self.select(charge_type_for_limit(limit, self.long_life_limit, capacity))
+            .await
+    }
+
+    async fn apply(&self) {
+        if let Err(e) = self.update().await {
+            warn!("Failed to apply battery charge limit: {e}");
+        }
+    }
+
+    async fn prepare_for_sleep(&self) {
+        if self.polling()
+            && let Err(e) = self.select(CHARGE_TYPE_LONG_LIFE).await
+        {
+            warn!("Failed to hold battery charge before sleep: {e}");
+        }
+    }
+}
+
+async fn inhibit_sleep(login1: Option<&Login1ManagerProxy<'_>>) -> Option<zbus::OwnedFd> {
+    login1?
+        .inhibit("sleep", "SteamOS Manager", "Battery charge limit", "delay")
+        .await
+        .inspect_err(|e| warn!("Failed to take sleep inhibitor: {e}"))
+        .ok()
+}
+
+async fn next_prepare_for_sleep(
+    signals: Option<&mut PrepareForSleepStream>,
+) -> Option<PrepareForSleep> {
+    match signals {
+        Some(signals) => signals.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+impl Service for ChargeTypesLimitService {
+    const NAME: &'static str = "charge-types-limit";
+
+    async fn run(&mut self) -> Result<()> {
+        let login1 = match system_connection().await {
+            Ok(connection) => Login1ManagerProxy::new(&connection)
+                .await
+                .inspect_err(|e| warn!("Failed to connect to logind: {e}"))
+                .ok(),
+            Err(e) => {
+                warn!("Failed to connect to system bus: {e}");
+                None
+            }
+        };
+        let mut sleep_signals = match login1.as_ref() {
+            Some(login1) => login1
+                .receive_prepare_for_sleep()
+                .await
+                .inspect_err(|e| warn!("Failed to watch for sleep: {e}"))
+                .ok(),
+            None => None,
+        };
+        let mut sleep_inhibitor = inhibit_sleep(login1.as_ref()).await;
+        let mut poll = interval(CHARGE_TYPES_POLL_INTERVAL);
+        poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        poll.reset();
+
+        self.apply().await;
+        loop {
+            tokio::select! {
+                _ = poll.tick() => {
+                    if !self.polling() {
+                        continue;
+                    }
+                },
+                res = self.limit.changed() => {
+                    if res.is_err() {
+                        return Ok(());
+                    }
+                },
+                Some(signal) = next_prepare_for_sleep(sleep_signals.as_mut()) => {
+                    match signal.args() {
+                        Ok(args) if args.start => {
+                            self.prepare_for_sleep().await;
+                            drop(sleep_inhibitor.take());
+                            continue;
+                        }
+                        Ok(_) => sleep_inhibitor = inhibit_sleep(login1.as_ref()).await,
+                        Err(e) => warn!("Failed to read PrepareForSleep: {e}"),
+                    }
+                },
+            }
+            self.apply().await;
+        }
+    }
+
+    async fn shutdown(&mut self) -> Result<()> {
+        if self.polling() {
+            self.select(CHARGE_TYPE_LONG_LIFE).await?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -2105,6 +2340,159 @@ pub(crate) mod test {
         );
 
         assert_eq!(get_max_charge_level().await.unwrap(), 80);
+    }
+
+    #[tokio::test]
+    async fn read_max_charge_level_charge_types() {
+        let handle = testing::start();
+
+        let config = DeviceConfig {
+            battery_charge_limit: Some(BatteryChargeLimitConfig {
+                suggested_minimum_limit: 80,
+                method: BatteryChargeLimitMethod::ChargeTypes {
+                    long_life_limit: 80,
+                },
+            }),
+            ..DeviceConfig::default()
+        };
+        handle.test.set_device_config(config).await;
+
+        let base = path(SB_PATHS[0]).join("BAT1");
+        create_dir_all(&base).await.expect("create_dir_all");
+
+        write(base.join("type"), "Battery\n").await.expect("write");
+
+        write(base.join(SB_CHARGE_TYPES_PATH), "[Standard] Long_Life\n")
+            .await
+            .expect("write");
+
+        assert_eq!(
+            find_battery_charge_path().await.unwrap(),
+            path(SB_PATHS[0]).join("BAT1/charge_types")
+        );
+
+        assert_eq!(get_max_charge_level().await.unwrap(), 0);
+
+        write(base.join(SB_CHARGE_TYPES_PATH), "Standard [Long_Life]\n")
+            .await
+            .expect("write");
+
+        assert_eq!(get_max_charge_level().await.unwrap(), 80);
+
+        assert!(check_charge_types_limit(90).await.is_ok());
+        assert!(check_charge_types_limit(101).await.is_err());
+        assert!(check_charge_types_limit(-1).await.is_err());
+        assert!(set_max_charge_level(90).await.is_err());
+    }
+
+    #[test]
+    fn charge_type_for_limit_values() {
+        // No limit
+        assert_eq!(charge_type_for_limit(0, 80, 50), CHARGE_TYPE_STANDARD);
+        assert_eq!(charge_type_for_limit(100, 80, 95), CHARGE_TYPE_STANDARD);
+        // At or below the firmware limit
+        assert_eq!(charge_type_for_limit(80, 80, 50), CHARGE_TYPE_LONG_LIFE);
+        assert_eq!(charge_type_for_limit(60, 80, 90), CHARGE_TYPE_LONG_LIFE);
+        // Above the firmware limit
+        assert_eq!(charge_type_for_limit(90, 80, 70), CHARGE_TYPE_STANDARD);
+        assert_eq!(charge_type_for_limit(90, 80, 89), CHARGE_TYPE_STANDARD);
+        assert_eq!(charge_type_for_limit(90, 80, 90), CHARGE_TYPE_LONG_LIFE);
+        assert_eq!(charge_type_for_limit(90, 80, 95), CHARGE_TYPE_LONG_LIFE);
+    }
+
+    #[tokio::test]
+    async fn charge_types_limit_service() {
+        let handle = testing::start();
+
+        let config = DeviceConfig {
+            battery_charge_limit: Some(BatteryChargeLimitConfig {
+                suggested_minimum_limit: 80,
+                method: BatteryChargeLimitMethod::ChargeTypes {
+                    long_life_limit: 80,
+                },
+            }),
+            ..DeviceConfig::default()
+        };
+        handle.test.set_device_config(config).await;
+
+        let base = path(SB_PATHS[0]).join("BAT1");
+        create_dir_all(&base).await.expect("create_dir_all");
+        write(base.join("type"), "Battery\n").await.expect("write");
+        let charge_types = base.join(SB_CHARGE_TYPES_PATH);
+        let capacity = base.join("capacity");
+        write(&charge_types, "[Standard] Long_Life\n")
+            .await
+            .expect("write");
+        write(&capacity, "85\n").await.expect("write");
+
+        let (tx, rx) = watch::channel(None);
+        let mut service = ChargeTypesLimitService::init(rx).await.expect("init");
+
+        // Nothing requested yet: leave the firmware setting alone
+        service.update().await.expect("update");
+        service.shutdown().await.expect("shutdown");
+        assert_eq!(
+            read_to_string(&charge_types).await.unwrap(),
+            "[Standard] Long_Life\n"
+        );
+
+        // Below the requested limit: keep charging
+        tx.send_replace(Some(90));
+        service.update().await.expect("update");
+        assert_eq!(
+            read_to_string(&charge_types).await.unwrap(),
+            "[Standard] Long_Life\n"
+        );
+
+        // Hold before shutdown
+        service.shutdown().await.expect("shutdown");
+        assert_eq!(read_to_string(&charge_types).await.unwrap(), "Long_Life");
+        write(&charge_types, "Standard [Long_Life]\n")
+            .await
+            .expect("write");
+
+        // Charge again after startup, then hold at the limit
+        service.update().await.expect("update");
+        assert_eq!(read_to_string(&charge_types).await.unwrap(), "Standard");
+        write(&charge_types, "[Standard] Long_Life\n")
+            .await
+            .expect("write");
+        write(&capacity, "90\n").await.expect("write");
+        service.update().await.expect("update");
+        assert_eq!(read_to_string(&charge_types).await.unwrap(), "Long_Life");
+        write(&charge_types, "Standard [Long_Life]\n")
+            .await
+            .expect("write");
+
+        // No limit
+        tx.send_replace(Some(0));
+        service.update().await.expect("update");
+        assert_eq!(read_to_string(&charge_types).await.unwrap(), "Standard");
+        write(&charge_types, "[Standard] Long_Life\n")
+            .await
+            .expect("write");
+        service.shutdown().await.expect("shutdown");
+        assert_eq!(
+            read_to_string(&charge_types).await.unwrap(),
+            "[Standard] Long_Life\n"
+        );
+    }
+
+    #[test]
+    fn parse_charge_types_level_selected() {
+        assert_eq!(
+            parse_charge_types_level("[Standard] Long_Life", 80).unwrap(),
+            0
+        );
+        assert_eq!(
+            parse_charge_types_level("Standard [Long_Life]", 80).unwrap(),
+            80
+        );
+        assert_eq!(
+            parse_charge_types_level("Fast [Adaptive] Long_Life", 80).unwrap(),
+            0
+        );
+        assert!(parse_charge_types_level("Standard Long_Life", 80).is_err());
     }
 
     #[test]
