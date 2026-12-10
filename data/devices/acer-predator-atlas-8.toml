@@ -1,0 +1,15 @@
+[[device]]
+dmi.sys_vendor = "Acer"
+dmi.product_name = "Predator PA08-I51"
+device = "predator_atlas"
+variant = "PA08-I51"
+friendly_name = "Acer Predator Atlas 8"
+
+[gpu_performance]
+driver = "intel"
+
+[tdp_limit]
+method = "power_station"
+
+[inputplumber]
+target_devices = ["deck-uhid", "keyboard", "mouse"]
