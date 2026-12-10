@@ -49,9 +49,9 @@ use crate::manager::{MANAGER_PATH, RemoteInterface, RemoteInterfaceConfig, Remot
 use crate::platform::platform_config;
 use crate::power::{
     BATTERY_DEFAULT_SUGGESTED_MINIMUM_LIMIT, CpuSchedulerManager, PlatformProfileDriver,
-    TdpManagerCommand, get_available_cpu_scaling_governors, get_cpu_boost_state,
-    get_cpu_scaling_governor, get_max_charge_level, platform_profile_driver, register_tdp_limit1,
-    unregister_tdp_limit1,
+    TdpManagerCommand, charge_types_long_life_limit, get_available_cpu_scaling_governors,
+    get_cpu_boost_state, get_cpu_scaling_governor, get_max_charge_level, platform_profile_driver,
+    register_tdp_limit1, unregister_tdp_limit1,
 };
 use crate::proxy::{
     BatteryChargeLimit1Proxy, CpuBoost1Proxy, FactoryReset1Proxy, FanControl1Proxy,
@@ -332,7 +332,12 @@ impl AmbientLightSensor1 {
 impl BatteryChargeLimit1 {
     #[zbus(property)]
     async fn max_charge_level(&self) -> fdo::Result<i32> {
-        let level = get_max_charge_level().await.map_err(to_zbus_fdo_error)?;
+        let level = if charge_types_long_life_limit().await.is_some() {
+            // Only the root daemon knows the requested charge_types limit
+            getter!(self, "MaxChargeLevel")?
+        } else {
+            get_max_charge_level().await.map_err(to_zbus_fdo_error)?
+        };
         if level <= 0 { Ok(-1) } else { Ok(level) }
     }
 
