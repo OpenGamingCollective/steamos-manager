@@ -31,8 +31,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, error, warn};
 use zbus::names::OwnedBusName;
 use zbus::proxy::CacheProperties;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue};
-use zbus::{Connection, ObjectServer, fdo};
+use zbus::{Connection, ObjectPath, ObjectServer, OwnedObjectPath, OwnedVariant, Variant, fdo};
 
 use crate::daemon::is_root;
 use crate::error::{to_zbus_error, to_zbus_fdo_error};
@@ -801,28 +800,25 @@ impl PowerStationTdpLimitManager {
 
     // Find appropriate GPU card path from PowerStation DBus service
     // Uses cached path if available, otherwise performs lookup
-    async fn find_gpu_card_path(&self) -> Result<String> {
+    async fn find_gpu_card_path(&self, connection: &Connection) -> Result<String> {
         // Check if we have a cached path
         if let Some(path) = self.gpu_card_path.lock().unwrap().clone() {
             return Ok(path);
         }
 
-        // Connect to the system DBus
-        let connection = Connection::system().await?;
-
         // Check if PowerStation service is available
-        if !self.check_dbus_service(&connection).await? {
+        if !self.check_dbus_service(connection).await? {
             bail!("PowerStation DBus service is not running");
         }
 
         // Query available GPU cards
-        let cards = self.query_gpu_cards(&connection).await?;
+        let cards = self.query_gpu_cards(connection).await?;
         if cards.is_empty() {
             bail!("No GPU cards found in PowerStation");
         }
 
         // Select the appropriate card (prefer discrete GPU if available)
-        let path = self.select_appropriate_card(&connection, cards).await?;
+        let path = self.select_appropriate_card(connection, cards).await?;
 
         // Cache the path for future use
         *self.gpu_card_path.lock().unwrap() = Some(path.clone());
@@ -919,7 +915,7 @@ impl PowerStationTdpLimitManager {
 
             // Get the Class property
             let class = proxy
-                .call::<_, _, OwnedValue>("Get", &(Self::DBUS_GPU_CARD_INTERFACE, "Class"))
+                .call::<_, _, OwnedVariant>("Get", &(Self::DBUS_GPU_CARD_INTERFACE, "Class"))
                 .await
                 .inspect_err(|message| error!("Error calling Get: {message}"))?;
 
@@ -939,149 +935,63 @@ impl PowerStationTdpLimitManager {
         bail!("No suitable GPU card found")
     }
 
-    // Set the TDP boost property
-    // Helper method to set any TDP-related property on PowerStation
-    async fn set_tdp_property(
-        &self,
-        interface: &str,
-        property_name: &str,
-        value: u32,
-    ) -> Result<()> {
-        debug!("Setting PowerStation TDP property {property_name} to {value}");
+    async fn properties_proxy(&self, connection: &Connection) -> Result<zbus::Proxy<'static>> {
+        let card_path = self
+            .find_gpu_card_path(connection)
+            .await
+            .inspect_err(|message| error!("Error finding GPU card path: {message}"))?;
 
-        // Connect to system DBus
-        let connection = Connection::system().await?;
-
-        // Find the GPU card path
-        let card_path = self.find_gpu_card_path().await?;
-
-        // Get a proxy to set the property
-        let path = ObjectPath::try_from(card_path.as_str())?;
-        let proxy = zbus::Proxy::new(
-            &connection,
+        Ok(zbus::Proxy::new(
+            connection,
             Self::DBUS_SERVICE_NAME,
-            path,
+            card_path,
             Self::DBUS_INTERFACE_PROPERTIES,
         )
         .await
-        .inspect_err(|message| error!("Error creating proxy: {message}"))?;
-
-        // Set the property (convert u32 to double)
-        proxy
-            .call::<_, _, ()>(
-                "Set",
-                &(
-                    interface,
-                    property_name,
-                    zbus::zvariant::Value::from(value as f64),
-                ),
-            )
-            .await
-            .inspect_err(|message| error!("Error calling Set: {message}"))?;
-
-        Ok(())
+        .inspect_err(|message| error!("Error creating proxy: {message}"))?)
     }
 
     async fn set_power_profile(&self, profile: &str) -> Result<()> {
         let connection = Connection::system().await?;
-        let card_path = self.find_gpu_card_path().await?;
-        let path = ObjectPath::try_from(card_path.as_str())?;
-        let proxy = zbus::Proxy::new(
-            &connection,
-            Self::DBUS_SERVICE_NAME,
-            path,
-            Self::DBUS_INTERFACE_PROPERTIES,
-        )
-        .await?;
+        let proxy = self.properties_proxy(&connection).await?;
         proxy
             .call::<_, _, ()>(
                 "Set",
                 &(
                     Self::DBUS_TDP_INTERFACE,
                     "PowerProfile",
-                    zbus::zvariant::Value::from(profile),
+                    Variant::from(profile),
                 ),
             )
             .await?;
         Ok(())
     }
 
-    async fn get_power_station_property(&self, property_name: &str) -> Result<OwnedValue> {
+    async fn get_power_station_property(&self, property_name: &str) -> Result<OwnedVariant> {
         let connection = Connection::system().await?;
-        let card_path = self.find_gpu_card_path().await?;
-        let path = ObjectPath::try_from(card_path.as_str())?;
-        let proxy = zbus::Proxy::new(
-            &connection,
-            Self::DBUS_SERVICE_NAME,
-            path,
-            Self::DBUS_INTERFACE_PROPERTIES,
-        )
-        .await?;
+        let proxy = self.properties_proxy(&connection).await?;
         Ok(proxy
-            .call::<_, _, OwnedValue>(
-                "Get",
-                &(Self::DBUS_TDP_INTERFACE, property_name),
-            )
+            .call::<_, _, OwnedVariant>("Get", &(Self::DBUS_TDP_INTERFACE, property_name))
             .await?)
     }
 
-    // Helper method to get property values from D-Bus
-    async fn get_tdp_property(&self, property_name: &str, interface: &str) -> Result<f64> {
-        // Connect to system DBus
-        let connection = Connection::system().await?;
-
-        // Find the GPU card path
-        let card_path = self
-            .find_gpu_card_path()
-            .await
-            .inspect_err(|message| error!("Error finding GPU card path: {message}"))?;
-
-        // Get a proxy to query property
-        let path = ObjectPath::try_from(card_path.as_str())?;
-        let proxy = zbus::Proxy::new(
-            &connection,
-            Self::DBUS_SERVICE_NAME,
-            path,
-            Self::DBUS_INTERFACE_PROPERTIES,
-        )
-        .await
-        .inspect_err(|message| error!("Error creating proxy: {message}"))?;
-
-        // Get the property
+    async fn get_tdp_property(proxy: &zbus::Proxy<'_>, property_name: &str) -> Result<f64> {
         let value = proxy
-            .call::<_, _, OwnedValue>("Get", &(interface, property_name))
+            .call::<_, _, OwnedVariant>("Get", &(Self::DBUS_TDP_INTERFACE, property_name))
             .await
             .inspect_err(|message| error!("Error calling Get for {property_name}: {message}"))?;
-
-        // Convert to f64
-        let value: f64 = value.try_into()?;
-        Ok(value)
+        Ok(value.try_into()?)
     }
 
-    async fn get_min_tdp(&self) -> Result<u32> {
-        let min_tdp = self
-            .get_tdp_property("MinTdp", Self::DBUS_TDP_INTERFACE)
-            .await?;
-        Ok(min_tdp.round() as u32)
-    }
-
-    async fn get_max_tdp(&self) -> Result<u32> {
-        let max_tdp = self
-            .get_tdp_property("MaxTdp", Self::DBUS_TDP_INTERFACE)
-            .await?;
-        Ok(max_tdp.round() as u32)
-    }
-
-    async fn get_max_boost(&self) -> Result<u32> {
-        let max_boost = self
-            .get_tdp_property("MaxBoost", Self::DBUS_TDP_INTERFACE)
-            .await?;
-        Ok(max_boost.round() as u32)
-    }
-
-    async fn set_tdp_boost(&self, boost: u32) -> Result<()> {
-        self.set_tdp_property(Self::DBUS_TDP_INTERFACE, "Boost", boost)
+    async fn tdp_range(proxy: &zbus::Proxy<'_>) -> Result<RangeInclusive<u32>> {
+        let min_tdp = Self::get_tdp_property(proxy, "MinTdp")
             .await
+            .map_err(|e| anyhow!("Error getting min TDP: {e}"))?;
+        let max_tdp = Self::get_tdp_property(proxy, "MaxTdp")
+            .await
+            .map_err(|e| anyhow!("Error getting max TDP: {e}"))?;
+        // Steam uses whole watts. Never round a slider endpoint outside the device's range.
+        Ok(min_tdp.ceil() as u32..=max_tdp.floor() as u32)
     }
 }
 
@@ -1089,42 +999,71 @@ impl PowerStationTdpLimitManager {
 impl TdpLimitManager for PowerStationTdpLimitManager {
     async fn get_tdp_limit(&self) -> Result<u32> {
         debug!("Getting PowerStation TDP limit");
-        let tdp_value = self
-            .get_tdp_property("TDP", Self::DBUS_TDP_INTERFACE)
-            .await?;
-        Ok(tdp_value.round() as u32)
+        let properties = self.properties_proxy(&system_connection().await?).await?;
+        let tdp = Self::get_tdp_property(&properties, "TDP").await?;
+        let rounded = tdp.round() as u32;
+        if tdp.fract() != 0.0 {
+            // Download mode saves this value and later writes it back. Prefer a
+            // writable neighbor without hiding readings far outside the range.
+            let range = Self::tdp_range(&properties).await?;
+            if range.contains(&(tdp.floor() as u32)) || range.contains(&(tdp.ceil() as u32)) {
+                return Ok(rounded.clamp(*range.start(), *range.end()));
+            }
+        }
+        Ok(rounded)
     }
 
     async fn set_tdp_limit(&self, limit: u32) -> Result<()> {
         debug!("Setting PowerStation TDP limit to {limit}");
-        // Check if limit is within range
-        let range = self.get_tdp_limit_range().await?;
+        let connection = system_connection().await?;
+        let properties = self.properties_proxy(&connection).await?;
+        let range = Self::tdp_range(&properties).await?;
         ensure!(
             range.contains(&limit),
             "TDP limit {} is outside allowed range {:?}",
             limit,
             range
         );
-        let max_boost = self.get_max_boost().await?;
+        let max_boost = Self::get_tdp_property(&properties, "MaxBoost").await?;
+        match connection
+            .call_method(
+                Some(properties.destination()),
+                properties.path().as_ref(),
+                Some(Self::DBUS_TDP_INTERFACE),
+                "SetTDPAndBoost",
+                &(f64::from(limit), max_boost),
+            )
+            .await
+        {
+            Ok(reply) => return Ok(reply.body().deserialize()?),
+            // Only these replies guarantee PowerStation hasn't written either setting.
+            Err(zbus::Error::FDO(error))
+                if matches!(
+                    *error,
+                    fdo::Error::UnknownMethod(_) | fdo::Error::NotSupported(_)
+                ) => {}
+            Err(error) => return Err(error.into()),
+        }
 
-        // Use the common method to set the TDP property
-        self.set_tdp_property(Self::DBUS_TDP_INTERFACE, "TDP", limit)
-            .await?;
-        self.set_tdp_boost(max_boost).await?;
+        for (property_name, value) in [("TDP", f64::from(limit)), ("Boost", max_boost)] {
+            properties
+                .call::<_, _, ()>(
+                    "Set",
+                    &(
+                        Self::DBUS_TDP_INTERFACE,
+                        property_name,
+                        Variant::from(value),
+                    ),
+                )
+                .await
+                .inspect_err(|message| error!("Error setting {property_name}: {message}"))?;
+        }
         Ok(())
     }
 
-    // Implementation of the required get_tdp_limit_range method
     async fn get_tdp_limit_range(&self) -> Result<RangeInclusive<u32>> {
-        let min_tdp = self
-            .get_min_tdp()
-            .await
-            .map_err(|e| anyhow!("Error getting min TDP: {e}"))?;
-        let max_tdp = self
-            .get_max_tdp()
-            .await
-            .map_err(|e| anyhow!("Error getting max TDP: {e}"))?;
-        Ok(min_tdp..=max_tdp)
+        let properties = self.properties_proxy(&system_connection().await?).await?;
+        Self::tdp_range(&properties).await
     }
 
     async fn is_active(&self) -> Result<bool> {
@@ -1650,6 +1589,9 @@ impl Service for TdpManagerService {
         }
     }
 }
+
+#[cfg(test)]
+mod power_station_test;
 
 #[cfg(test)]
 pub(crate) mod test {
