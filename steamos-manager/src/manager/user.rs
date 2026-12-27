@@ -1361,6 +1361,39 @@ impl Storage1 {
     }
 }
 
+impl TdpLimit1 {
+    async fn range(&self) -> Result<std::ops::RangeInclusive<u32>> {
+        let (tx, rx) = oneshot::channel();
+        self.manager.send(TdpManagerCommand::GetTdpLimitRange(tx))?;
+        rx.await?
+    }
+
+    // Publish both bounds from the same backend read. A power source change
+    // is not a request to change the user's selected limit.
+    pub(crate) async fn notify_range(connection: &Connection) -> Result<()> {
+        let Ok(interface) = connection
+            .object_server()
+            .interface::<_, Self>(MANAGER_PATH)
+            .await
+        else {
+            return Ok(());
+        };
+        let range = interface.get().await.range().await?;
+        let changed = HashMap::from([
+            ("TdpLimitMin", Variant::new(*range.start())),
+            ("TdpLimitMax", Variant::new(*range.end())),
+        ]);
+        fdo::Properties::properties_changed(
+            interface.signal_emitter(),
+            Self::name(),
+            changed,
+            Default::default(),
+        )
+        .await?;
+        Ok(())
+    }
+}
+
 #[remote(
     name = "com.steampowered.SteamOSManager1.TdpLimit1",
     register = register_tdp_limit1,
@@ -1400,36 +1433,14 @@ impl TdpLimit1 {
             .map_err(|_| fdo::Error::Failed(String::from("Failed to set TDP limit")))
     }
 
-    #[zbus(property(emits_changed_signal = "const"))]
+    #[zbus(property)]
     async fn tdp_limit_min(&self) -> u32 {
-        let (tx, rx) = oneshot::channel();
-        if self
-            .manager
-            .send(TdpManagerCommand::GetTdpLimitRange(tx))
-            .is_err()
-        {
-            0
-        } else if let Ok(range) = rx.await {
-            range.map(|r| *r.start()).unwrap_or(0)
-        } else {
-            0
-        }
+        self.range().await.map(|r| *r.start()).unwrap_or(0)
     }
 
-    #[zbus(property(emits_changed_signal = "const"))]
+    #[zbus(property)]
     async fn tdp_limit_max(&self) -> u32 {
-        let (tx, rx) = oneshot::channel();
-        if self
-            .manager
-            .send(TdpManagerCommand::GetTdpLimitRange(tx))
-            .is_err()
-        {
-            0
-        } else if let Ok(range) = rx.await {
-            range.map(|r| *r.end()).unwrap_or(0)
-        } else {
-            0
-        }
+        self.range().await.map(|r| *r.end()).unwrap_or(0)
     }
 }
 
@@ -2958,6 +2969,52 @@ mod test {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn tdp_range_change_notifies_clients_without_setting_a_limit() -> Result<()> {
+        let mut handle = testing::start();
+        let connection = handle.new_dbus().await?;
+        // TdpLimit1 may be absent on an inactive profile.
+        TdpLimit1::notify_range(&connection).await?;
+
+        let (manager, mut requests) = unbounded_channel();
+        let tdp = TdpLimit1 {
+            manager,
+            order: SerialOrderValidator::default(),
+        };
+        connection.object_server().at(MANAGER_PATH, tdp).await?;
+        let client = handle.new_connection().await?;
+        let proxy = fdo::PropertiesProxy::builder(&client)
+            .destination(connection.unique_name().unwrap())
+            .path(MANAGER_PATH)
+            .build()
+            .await?;
+        let mut changes = proxy.receive_properties_changed().await?;
+
+        for max in [25_u32, 30, 25] {
+            let respond = async {
+                let Some(TdpManagerCommand::GetTdpLimitRange(reply)) = requests.recv().await else {
+                    panic!("Expected a range read");
+                };
+                reply.send(Ok(7..=max)).unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let (result, ()) = tokio::join!(TdpLimit1::notify_range(&connection), respond);
+                result
+            })
+            .await??;
+            let signal = tokio::time::timeout(Duration::from_secs(2), changes.next())
+                .await?
+                .unwrap();
+            let args = signal.args()?;
+            assert_eq!(args.interface_name, TdpLimit1::name());
+            assert_eq!(args.changed_properties.len(), 2);
+            assert_eq!(args.changed_properties["TdpLimitMin"], Variant::new(7_u32));
+            assert_eq!(args.changed_properties["TdpLimitMax"], Variant::new(max));
+            assert!(requests.is_empty());
+        }
+        Ok(())
     }
 
     #[tokio::test]

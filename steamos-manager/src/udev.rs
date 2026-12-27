@@ -14,13 +14,14 @@ use tokio::io::unix::AsyncFd;
 use tokio::select;
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel, unbounded_channel};
 use tokio::task::{JoinHandle, spawn};
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 use tracing::debug;
 use udev::{Event, EventType, MonitorBuilder};
 use zbus::object_server::{InterfaceRef, SignalEmitter};
 use zbus::{self, Connection, interface};
 
 use crate::Service;
+use crate::manager::user::TdpLimit1;
 
 const PATH: &str = "/com/steampowered/SteamOSManager1";
 
@@ -39,6 +40,7 @@ where
 
 #[derive(Debug)]
 enum UdevEvent {
+    MainsChanged,
     OverCurrent {
         devpath: String,
         port: String,
@@ -64,6 +66,12 @@ impl Service for UdevMonitor {
                 r = ev_receiver.recv() => r.ok_or(anyhow!("udev event pipe broke"))?,
             };
             match ev {
+                UdevEvent::MainsChanged => {
+                    let connection = self.udev_object.signal_emitter().connection();
+                    if let Err(e) = TdpLimit1::notify_range(connection).await {
+                        debug!("Could not refresh TDP bounds: {e}");
+                    }
+                }
                 UdevEvent::OverCurrent {
                     devpath,
                     port,
@@ -116,24 +124,40 @@ impl UdevDbusObject {
 }
 
 async fn run_udev(tx: UnboundedSender<UdevEvent>, mut shutdown_rx: Receiver<()>) -> Result<()> {
-    let usb_monitor = MonitorBuilder::new()?
+    let monitor = MonitorBuilder::new()?
         .match_subsystem_devtype("usb", "usb_interface")?
+        .match_subsystem("power_supply")?
         .listen()?;
     let fd = unsafe {
-        AsyncFd::register_with_interest(
-            usb_monitor.as_raw_fd(),
-            Interest::READABLE | Interest::ERROR,
-        )?
+        AsyncFd::register_with_interest(monitor.as_raw_fd(), Interest::READABLE | Interest::ERROR)?
     };
-    let mut iter = usb_monitor.iter();
+    let mut iter = monitor.iter();
+    // Firmware can update the SPL range shortly after the mains event.
+    // Coalesce a burst of changes without blocking USB event handling.
+    let settle = sleep(Duration::ZERO);
+    tokio::pin!(settle);
+    let mut pending = false;
     loop {
         select! {
             guard = fd.ready(Interest::READABLE) => {
                 let mut guard = guard?;
                 for ev in iter.by_ref() {
-                    process_usb_event(&ev, &tx)?;
+                    match ev.subsystem().and_then(|s| s.to_str()) {
+                        Some("usb") => process_usb_event(&ev, &tx)?,
+                        Some("power_supply")
+                            if ev.property_value("POWER_SUPPLY_TYPE") == Some("Mains".as_ref()) =>
+                        {
+                            settle.as_mut().reset(Instant::now() + Duration::from_secs(1));
+                            pending = true;
+                        }
+                        _ => {}
+                    }
                 };
                 guard.clear_ready();
+            },
+            _ = &mut settle, if pending => {
+                pending = false;
+                tx.send(UdevEvent::MainsChanged)?;
             },
             _ = shutdown_rx.recv() => break Ok(()),
             _ = fd.ready(Interest::ERROR) => bail!("Event poller encountered unknown flags"),
